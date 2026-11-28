@@ -1,0 +1,14 @@
+{
+  "mainBranch": "main",
+  "workBranch": "work",
+  "remote": "origin",
+  "syncCommitPrefix": "SFTP sync:",
+  "excludeCommits": [],
+  "sftp": {
+    "host": "sftp.example.com",
+    "username": "deploy",
+    "port": 22,
+    "remoteRoot": "/",
+    "passwordFile": "~/.worklog/example-site"
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "name": "sftp-worklog",
+  "version": "0.6.2",
+  "description": "Git version control, byte-for-byte upload verification and daily work reports for websites deployed over SFTP",
+  "author": "Brayan Martinez (https://www.brayanmartinez.com/)",
+  "license": "MIT",
+  "homepage": "https://github.com/Brayanketchup/sftp-worklog#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Brayanketchup/sftp-worklog.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Brayanketchup/sftp-worklog/issues"
+  },
+  "type": "module",
+  "bin": {
+    "worklog": "./dist/index.js"
+  },
+  "main": "dist/index.js",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "cli",
+    "git",
+    "sftp",
+    "deployment",
+    "legacy",
+    "worklog",
+    "report",
+    "standup",
+    "timesheet",
+    "productivity",
+    "typescript"
+  ],
+  "dependencies": {
+    "chalk": "^5.4.1",
+    "commander": "^12.1.0",
+    "ora": "^8.2.0",
+    "simple-git": "^3.27.0",
+    "ssh2-sftp-client": "^12.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/ssh2": "^1.15.6",
+    "@types/ssh2-sftp-client": "^9.0.6",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
