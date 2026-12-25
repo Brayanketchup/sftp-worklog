@@ -34,10 +34,17 @@ export class SftpSession {
   constructor(
     readonly site: string,
     readonly config: SftpConfig,
+    /** The server's name in the config ("production"), or null when it has none. */
+    readonly server: string | null = null,
   ) {}
 
-  get label(): string {
+  get address(): string {
     return `${this.config.username}@${this.config.host}`;
+  }
+
+  /** What messages call this connection: the server's name, then where it is. */
+  get label(): string {
+    return this.server ? `${this.server} ${this.address}` : this.address;
   }
 
   remotePath(rel: string): string {

@@ -28,7 +28,7 @@ program
   .description(
     'Automates a Git-based SFTP sync workflow (snapshot branch + work branch) and generates daily work reports.',
   )
-  .version('0.6.2');
+  .version('0.7.0');
 
 registerPullCommand(program);
 registerSyncCommand(program);

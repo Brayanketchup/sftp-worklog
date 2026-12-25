@@ -43,7 +43,7 @@ Today — 2026-01-15
 - **Safe by design.** Reading the server can be automated; **uploading always needs a person to type the password**. No flag, setting or stored credential gets around that.
 - **Reports from Git history.** Daily, range or standup reports in terminal, Markdown or JSON. Server imports never inflate your numbers.
 - **Clean architecture.** All Git access goes through one service class; read-only commands switch it into a mode where any write throws. Report data is built separately from rendering, so each output format is a pure function.
-- **Multi-site.** One repository per website, all driven from the parent folder.
+- **Multi-site, multi-server.** One repository per website, all driven from the parent folder. A site can name several servers (production, staging) and every SFTP command takes `--server <name>`.
 
 ## How it works
 

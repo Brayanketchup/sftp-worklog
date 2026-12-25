@@ -128,6 +128,47 @@ async function uncommittedFiles(git: GitService): Promise<UncommittedFile[]> {
     .sort((a, b) => a.path.localeCompare(b.path));
 }
 
+export interface RemoteDiff {
+  /** The remote branch compared against (origin/master), or null when the repository has none. */
+  upstream: string | null;
+  /** Paths whose working-tree copy is not what the remote holds, deletions left out. */
+  paths: string[];
+  /** Files the remote has that the working tree no longer does. */
+  deleted: number;
+  /** Commits on the remote that work has not merged yet. */
+  behind: number;
+}
+
+/**
+ * What a pull request would still have to carry: every tracked file whose
+ * working-tree copy differs from the remote's default branch, whether the
+ * change was committed today, last week, or not at all. The comparison is
+ * against the last remote commit work already contains, so a commit the remote
+ * received since the last pull is counted in `behind`, not listed as yours.
+ * Reads the tracking ref as it stands: `worklog pull` is what refreshes it.
+ */
+export async function remoteDiff(git: GitService, config: WorklogConfig): Promise<RemoteDiff> {
+  const none: RemoteDiff = { upstream: null, paths: [], deleted: 0, behind: 0 };
+  if (!(await git.hasRemote(config.remote))) return none;
+  const upstream = await git.remoteHead(config.remote);
+  if (!upstream) return none;
+  const base = await git.mergeBase(upstream, 'HEAD');
+  if (!base) return { ...none, upstream };
+  const rows = await git.namesDifferingFrom(base);
+  return {
+    upstream,
+    paths: rows.filter((r) => r.status !== 'D').map((r) => r.path).sort((a, b) => a.localeCompare(b)),
+    deleted: rows.filter((r) => r.status === 'D').length,
+    behind: await git.commitsAhead('HEAD', upstream),
+  };
+}
+
+/** Does the range end today? Only then does the working tree belong in the report. */
+function reachesToday(options: ReportOptions): boolean {
+  const spec = resolveSpec(options);
+  return spec.kind !== 'commit' && (spec.until ?? '') >= todayISO();
+}
+
 export function renderOptions(options: ReportOptions): RenderOptions {
   const group = options.group ?? 'dir';
   if (!['dir', 'day', 'none'].includes(group)) {
@@ -173,31 +214,50 @@ async function pathList(options: ReportOptions): Promise<void> {
   const repos = await openRepos(options.all);
   const committed: string[] = [];
   const pending: string[] = [];
-  for (const { git, config } of repos) {
+  const offRemote: string[] = [];
+  const behind: string[] = [];
+  const withRemote = reachesToday(options);
+  for (const { git, config, name } of repos) {
     const data = await loadReport(options, config, git, true);
-    for (const file of data.filesModified) committed.push(fullPath(data, file.path));
-    for (const file of data.uncommitted) {
-      if (file.state !== 'deleted') pending.push(fullPath(data, file.path));
+    const listed = new Set<string>();
+    for (const file of data.filesModified) {
+      committed.push(fullPath(data, file.path));
+      listed.add(file.path);
     }
+    for (const file of data.uncommitted) {
+      if (file.state === 'deleted') continue;
+      pending.push(fullPath(data, file.path));
+      listed.add(file.path);
+    }
+    if (!withRemote) continue;
+    const gh = await remoteDiff(git, config);
+    for (const p of gh.paths) if (!listed.has(p)) offRemote.push(fullPath(data, p));
+    if (gh.behind > 0) behind.push(`${name} +${gh.behind}`);
   }
   committed.sort((a, b) => a.localeCompare(b));
   pending.sort((a, b) => a.localeCompare(b));
+  offRemote.sort((a, b) => a.localeCompare(b));
 
   for (const line of committed) log.plain(chalk.blueBright(line));
   for (const line of pending) log.plain(chalk.red(line));
+  for (const line of offRemote) log.plain(chalk.yellow(line));
 
-  const total = committed.length + pending.length;
-  if (total === 0) {
+  const all = [...committed, ...pending, ...offRemote];
+  if (all.length === 0) {
     log.dim(`No changed files for ${resolveSpec(options).label}.`);
-    return;
+  } else {
+    if (options.copy) await copyToClipboard(`${all.join('\r\n')}\r\n`);
+    const parts = [chalk.blueBright(`${committed.length} committed`)];
+    if (pending.length > 0) parts.push(chalk.red(`${pending.length} not committed`));
+    if (offRemote.length > 0) {
+      parts.push(chalk.yellow(`${offRemote.length} from earlier days, still not in the remote`));
+    }
+    if (options.copy) parts.push(`${all.length} path${all.length === 1 ? '' : 's'} copied`);
+    log.dim(`  ${parts.join(' · ')} · whole report: worklog report --full`);
   }
-  if (options.copy) {
-    await copyToClipboard(`${[...committed, ...pending].join('\r\n')}\r\n`);
+  if (behind.length > 0) {
+    log.plain(chalk.yellow(`  ! The remote has commits work lacks (${behind.join(', ')}): run worklog pull`));
   }
-  const parts = [`${committed.length} committed`];
-  if (pending.length > 0) parts.push(chalk.red(`${pending.length} not committed`));
-  if (options.copy) parts.push(`${total} path${total === 1 ? '' : 's'} copied`);
-  log.dim(`  ${parts.join(' · ')} · whole report: worklog report --full`);
 }
 
 async function fullReport(options: ReportOptions): Promise<void> {
@@ -207,11 +267,17 @@ async function fullReport(options: ReportOptions): Promise<void> {
   const sections: string[] = [];
   const paths: string[] = [];
   const idle: string[] = [];
+  const offRemote: string[] = [];
+  const withRemote = reachesToday(options);
   let pending = 0;
 
   for (const { git, config, name } of repos) {
     const data = await loadReport(options, config, git);
     pending += data.uncommitted.length;
+    if (withRemote) {
+      const gh = await remoteDiff(git, config);
+      for (const p of gh.paths) offRemote.push(fullPath(data, p));
+    }
     for (const file of data.filesModified) paths.push(fullPath(data, file.path));
     for (const file of data.uncommitted) {
       if (file.state !== 'deleted') paths.push(fullPath(data, file.path));
@@ -268,6 +334,13 @@ async function fullReport(options: ReportOptions): Promise<void> {
       await copyToClipboard(`${paths.join('\r\n')}\r\n`);
       log.success(`${paths.length} path${paths.length === 1 ? '' : 's'} copied, one per line.`);
     }
+  }
+
+  if (offRemote.length > 0 && format !== 'json' && !options.output) {
+    offRemote.sort((a, b) => a.localeCompare(b));
+    log.plain('');
+    log.plain(chalk.yellow(`Not in the remote (${offRemote.length}), committed or not, any day:`));
+    for (const line of offRemote) log.plain(chalk.yellow(`  ${line}`));
   }
 
   if (pending > 0 && format !== 'json' && !options.output) {

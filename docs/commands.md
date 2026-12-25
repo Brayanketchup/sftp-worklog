@@ -168,7 +168,7 @@ worklog report --format standup    # a block to paste into standup
 worklog report -o ~/report.md      # write Markdown to a file
 ```
 
-**The default output is a path list.** Every file changed in the range, across every repository, one path per line with the repository folder first (`example.com/app/profile.cgi`), sorted by that path; committed in blue, then the uncommitted working-tree edits in red; one dim count line at the end. Select it and paste into a spreadsheet: one path per row. `--copy` does the paste side for you. `--full` (or any of `--stats`, `--code`, `--format`, `-o`) gives the whole report below.
+**The default output is a path list.** Every file changed in the range, across every repository, one path per line with the repository folder first (`example.com/app/profile.cgi`), sorted by that path; committed in blue, then the uncommitted working-tree edits in red, then in yellow the files changed on an earlier day that the remote's default branch still does not have (only when the range reaches today); one dim count line at the end, plus a warning when the remote has commits `work` lacks. Select it and paste into a spreadsheet: one path per row. `--copy` does the paste side for you. `--full` (or any of `--stats`, `--code`, `--format`, `-o`) gives the whole report below.
 
 **How the numbers are computed:**
 
@@ -285,6 +285,20 @@ The SFTP side, added in v0.6 (`ssh2-sftp-client`). Each site's `worklog.config.j
 }
 ```
 
+A site with more than one server names them under `servers` instead, and says which one a bare command uses:
+
+```json
+{
+  "servers": {
+    "production": { "host": "sftp.example.com", "username": "deploy" },
+    "staging": { "host": "staging.example.com", "username": "deploy", "remoteRoot": "/site" }
+  },
+  "defaultServer": "production"
+}
+```
+
+Every SFTP command takes `--server <name>`. With several servers and no `defaultServer` the command stops instead of guessing, because the next thing it does may be an upload. `worklog sftp servers` lists what each site has. The snapshot branch mirrors the **default** server only: a `download` from another one is written to the working tree and never recorded as a snapshot.
+
 The password can be stored: `"passwordFile": "~/.worklog/<any-name>"` (first line = the password; keep it outside the repositories) or `"password"` inline; then the read commands stop asking. `upload` always asks: writing to the live site is typed by a person every time. `verify`, `download`, `sftp ls` and `sftp cat` may instead use `"privateKey": "~/.ssh/<key>"` (its public half in the account's `authorized_keys`). There is no delete, rename or chmod command. `upload` lists every file with its local and server path before asking `[y/N]`. **`upload` never uses the key:** it needs a real terminal and asks for the password every time (echo off, once per `user@host` per run, never stored). That is deliberate: reading the server can be automated, writing the live site is always a person's act. `worklog sftp install-key` is the one-time setup: it asks the password, appends the key's public half to the account's `authorized_keys`, and reconnects with the key to prove it. A connection is opened for the command and closed at the end.
 
 ```bash
@@ -297,6 +311,8 @@ worklog sftp ls app/lib              # a server folder with dates and sizes
 worklog sftp cat app/profile.cgi --grep "sub main"   # read part of a server file, nothing saved
 worklog sftp cat app/logs/debug.log --tail 40
 worklog sftp ls app -r --since 2026-01-29 --files   # what changed on the server today, as paths
+worklog verify --server staging     # the same check against another server of the site
+worklog sftp servers                # the servers each site names, connects to nothing
 ```
 
 `verify` and `upload` compare **bytes**, not dates: the server copy is downloaded into memory and compared with the working-tree file. A differing server copy is then hashed and looked up among every version the repository holds of that path (each commit on the current branch's history, which includes the merged snapshots, plus the snapshot branch's own tip) to tell `NOT UPLOADED` (the server holds a version you committed or snapshotted, so the only difference is your edit; a dim line says which one) from `SERVER CHANGED` (the server bytes match nothing you hold: someone changed the server copy after your snapshot; a red *ACTION NEEDED* banner says what to download) and `NOT MERGED` (the server holds the snapshot branch's version but that snapshot was never merged into your branch, usually an unfinished merge; blocked, run `worklog doctor` / `worklog pull`). Until v0.6.0 only the snapshot tip was consulted, so a file whose server copy was your own earlier upload came out as `SERVER CHANGED`. The modified times are printed next to each other for context. By default both take the files **committed** in the range; uncommitted edits are listed but not touched, since they may be another session's unfinished work (`--include-uncommitted`, or name the files). `upload` sends only the `NOT UPLOADED`/missing files, in the order given, creates missing folders, reads each file back and reports `uploaded` or `MISMATCH after upload`. Each file keeps the permission bits it had on the server (the mode is read before the write and passed to the transfer; a file new to the server gets 755 for `.cgi`/`.pl`, 644 otherwise), the mode is read back and shown, and `MODE CHANGED by upload` is an error. Until v0.6.1 the transfer left every uploaded file at 666 (the ssh2 write stream's default, applied with fchmod right after opening the file): a CGI run directly by the web server lost its execute bit and answered 500. `verify` prints each server file's mode and flags, in red and with exit 1, a `.cgi`/`.pl` without an execute bit or any file writable by every account. A `SERVER CHANGED` or `NOT MERGED` file stops the site's upload unless `--force`. It also refuses a file that would put CRLF line endings on a server copy that has none (`--force`). `download` refuses to overwrite a file with uncommitted local edits (`--force`), writes the fetched files, then runs `sync` on them (`--no-sync` to skip, `-m` for the subject).
@@ -325,6 +341,8 @@ Defaults work out of the box. To override, drop a `worklog.config.json` in the *
 | `syncBaselineMarker` | `initial dump` | A snapshot whose subject continues with this after the prefix (`sync -m "initial dump: …"`) is a one-time bulk import: reports count it in the footer but don't list its files. |
 | `sessionGapMinutes` | `90` | Silence that separates two bursts of commits in a report. |
 | `sftp` | — | `{ host, username, port, remoteRoot, passwordFile, password, privateKey }` for verify/upload/download/sftp ls/sftp cat. `passwordFile` (first line) or `password` skips the prompt for reads; a key serves reads only. `upload` always asks for the password. |
+| `servers` | — | Several servers by name, each with the same keys as `sftp`. Pick one with `--server <name>`. |
+| `defaultServer` | — | The server used without `--server`. Not needed when there is only one. |
 | `diffContext` | `3` | Context lines around each change under `--code`. |
 | `diffMaxFileLines` | `80` | Diff lines printed per file under `--code`. |
 | `diffMaxLines` | `400` | Total diff lines printed under `--code`. |

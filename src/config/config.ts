@@ -2,8 +2,10 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WorklogError } from '../utils/errors.js';
 
-/** How to reach the site's SFTP server. The password is never stored. */
+/** How to reach one of the site's SFTP servers. */
 export interface SftpConfig {
+  /** A name for the server ("production"). Under `servers` the key is the name. */
+  name?: string;
   host: string;
   username: string;
   /** Default 22. */
@@ -56,8 +58,71 @@ export interface WorklogConfig {
   diffContext: number;
   diffMaxFileLines: number;
   diffMaxLines: number;
-  /** SFTP server for verify/upload/download/sftp ls. Absent = those commands refuse. */
+  /**
+   * The site's SFTP servers by name, for verify/upload/download/sftp ls/cat:
+   * `"servers": { "production": { host, … }, "staging": { host, … } }`. A command
+   * picks one with `--server <name>`, otherwise `defaultServer`.
+   */
+  servers?: Record<string, SftpConfig>;
+  /** The server the commands use when `--server` is not given. */
+  defaultServer?: string;
+  /** One server, the older form; `sftp.name` names it. Counts as one more entry of `servers`. */
   sftp?: SftpConfig;
+}
+
+export interface NamedServer {
+  /** Null only for an `sftp` block that carries no name. */
+  name: string | null;
+  config: SftpConfig;
+  isDefault: boolean;
+}
+
+/** Every server the config names, with the one a bare command would use marked. */
+export function listServers(config: WorklogConfig): NamedServer[] {
+  const found: Array<{ name: string | null; config: SftpConfig }> = [];
+  for (const [name, cfg] of Object.entries(config.servers ?? {})) found.push({ name, config: cfg });
+  if (config.sftp) found.push({ name: config.sftp.name?.trim() || null, config: config.sftp });
+  const wanted = config.defaultServer?.trim().toLowerCase();
+  return found.map((s) => ({
+    ...s,
+    isDefault: wanted ? s.name?.toLowerCase() === wanted : found.length === 1,
+  }));
+}
+
+/**
+ * The server a command talks to: the one named, else the default. With more
+ * than one server and no default the command stops rather than guess, since
+ * the next thing it does may be an upload.
+ */
+export function resolveServer(config: WorklogConfig, wanted: string | undefined, site: string, repoRoot: string): NamedServer {
+  const servers = listServers(config);
+  const file = join(repoRoot, CONFIG_FILENAME);
+  const names = servers.map((s) => s.name ?? '(unnamed)').join(', ');
+  if (servers.length === 0) {
+    throw new WorklogError(
+      `${site}: no SFTP server configured.`,
+      `Add to ${file}:  "servers": { "<name>": { "host": "…", "username": "…", "port": 22, "remoteRoot": "/" } }`,
+    );
+  }
+  let picked: NamedServer | undefined;
+  if (wanted) {
+    picked = servers.find((s) => s.name?.toLowerCase() === wanted.trim().toLowerCase());
+    if (!picked) throw new WorklogError(`${site}: no server named "${wanted}".`, `Configured in ${file}: ${names}`);
+  } else {
+    picked = servers.find((s) => s.isDefault);
+    if (!picked) {
+      throw new WorklogError(
+        config.defaultServer
+          ? `${site}: "defaultServer" is "${config.defaultServer}", which is not one of its servers (${names}).`
+          : `${site}: more than one server is configured (${names}) and none is the default.`,
+        `Say which with --server <name>, or set "defaultServer" in ${file}.`,
+      );
+    }
+  }
+  if (!picked.config.host || !picked.config.username) {
+    throw new WorklogError(`${site}: the server ${picked.name ?? ''} needs "host" and "username".`, `Fix it in ${file}.`);
+  }
+  return picked;
 }
 
 export const DEFAULT_CONFIG: WorklogConfig = {

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import type { Command } from 'commander';
 import chalk from 'chalk';
-import { loadConfig, type SftpConfig, type WorklogConfig } from '../config/config.js';
+import { listServers, loadConfig, resolveServer, type NamedServer, type WorklogConfig } from '../config/config.js';
 import { GitService } from '../git/repo.js';
 import {
   PasswordCache,
@@ -27,6 +27,7 @@ interface RangeOptions {
   last?: string;
   all?: boolean;
   includeUncommitted?: boolean;
+  server?: string;
 }
 
 interface UploadOptions extends RangeOptions {
@@ -40,12 +41,14 @@ interface DownloadOptions {
   force?: boolean;
   sync: boolean;
   message?: string;
+  server?: string;
 }
 
 interface LsOptions {
   recursive?: boolean;
   since?: string;
   files?: boolean;
+  server?: string;
 }
 
 interface CatOptions {
@@ -54,9 +57,11 @@ interface CatOptions {
   grep?: string;
   context?: string;
   numbers?: boolean;
+  server?: string;
 }
 
 const RANGE_HELP = 'with no paths: the files committed on this day, YYYY-MM-DD (defaults to today)';
+const SERVER_HELP = 'which server of the site, by its name in worklog.config.json (default: its defaultServer)';
 const UNCOMMITTED_HELP = 'with no paths: also take the uncommitted working-tree edits (default: committed files only)';
 
 export function registerSftpCommands(program: Command): void {
@@ -70,6 +75,7 @@ export function registerSftpCommands(program: Command): void {
     .option('--last <days>', 'with no paths: the last N days')
     .option('--include-uncommitted', UNCOMMITTED_HELP)
     .option('--all', 'every sibling repository')
+    .option('--server <name>', SERVER_HELP)
     .action(runAction(verifyAction));
 
   program
@@ -82,6 +88,7 @@ export function registerSftpCommands(program: Command): void {
     .option('--last <days>', 'with no paths: the last N days')
     .option('--include-uncommitted', UNCOMMITTED_HELP)
     .option('--all', 'every sibling repository')
+    .option('--server <name>', SERVER_HELP)
     .option('-n, --dry-run', 'compare only; upload nothing (same as verify)')
     .option('--yes', 'skip the "Upload N files?" question (the password is still asked)')
     .option('--force', 'upload even over a server copy that changed since your snapshot, or with CRLF')
@@ -95,6 +102,7 @@ export function registerSftpCommands(program: Command): void {
     .option('--force', 'overwrite a file that has uncommitted local edits')
     .option('--no-sync', 'write the files but do not run worklog sync on them')
     .option('-m, --message <message>', 'subject for the sync commit')
+    .option('--server <name>', SERVER_HELP)
     .action(runAction(downloadAction));
 
   const sftp = program.command('sftp').description('Look at the SFTP server directly');
@@ -105,6 +113,7 @@ export function registerSftpCommands(program: Command): void {
     .option('-r, --recursive', 'descend into sub-folders')
     .option('--since <date>', 'only entries modified on or after this day, YYYY-MM-DD')
     .option('--files', 'files only, as bare paths one per line')
+    .option('--server <name>', SERVER_HELP)
     .action(runAction(lsAction));
   sftp
     .command('cat')
@@ -115,12 +124,19 @@ export function registerSftpCommands(program: Command): void {
     .option('--grep <regex>', 'only lines matching this pattern (case-insensitive)')
     .option('-C, --context <n>', 'with --grep, lines of context around each match (default 0)')
     .option('-n, --numbers', 'prefix each line with its line number')
+    .option('--server <name>', SERVER_HELP)
     .action(runAction(catAction));
   sftp
     .command('install-key')
     .description('Put the read key\'s public half in the account\'s authorized_keys (asks the password once)')
     .argument('[site]', 'ignored; lets the command be routed from the container folder')
+    .option('--server <name>', SERVER_HELP)
     .action(runAction(installKeyAction));
+  sftp
+    .command('servers')
+    .description('List the servers each site names in its worklog.config.json (connects to nothing)')
+    .option('--all', 'every sibling repository')
+    .action(runAction(serversAction));
 }
 
 // ---------------------------------------------------------------------------
@@ -134,6 +150,8 @@ interface Target {
   files: string[];
   /** Changed in the range but not committed: shown, never uploaded by default. */
   skipped: string[];
+  /** The server asked for with --server; absent = the site's default. */
+  server?: string;
 }
 
 /**
@@ -240,10 +258,16 @@ async function collectTargets(files: string[], options: RangeOptions): Promise<T
     const root = await git.ensureRepo();
     const config = await loadConfig(root);
     const rels = [...new Set(files.map((f) => toRepoRelative(f, root)))];
-    return [{ git, root, config, name: path.basename(root), files: rels, skipped: [] }];
+    return [{ git, root, config, name: path.basename(root), files: rels, skipped: [], server: options.server }];
   }
   const targets: Target[] = [];
+  const without: string[] = [];
   for (const repo of await openRepos(options.all)) {
+    // A named server that a site does not have is no error across many sites.
+    if (options.all && options.server && !hasServer(repo.config, options.server)) {
+      without.push(repo.name);
+      continue;
+    }
     const data = await loadReport(options as ReportOptions, repo.config, repo.git, true);
     const rels = new Set<string>(data.filesModified.map((f) => f.path));
     const skipped: string[] = [];
@@ -253,9 +277,10 @@ async function collectTargets(files: string[], options: RangeOptions): Promise<T
       else if (!rels.has(f.path)) skipped.push(f.path);
     }
     if (rels.size > 0 || skipped.length > 0) {
-      targets.push({ ...repo, files: [...rels].sort(), skipped: skipped.sort() });
+      targets.push({ ...repo, files: [...rels].sort(), skipped: skipped.sort(), server: options.server });
     }
   }
+  if (without.length > 0) log.plain(chalk.dim(`  no server named "${options.server}": ${without.join(', ')} (skipped)`));
   return targets;
 }
 
@@ -264,15 +289,12 @@ function gitBlobHash(content: Buffer): string {
   return createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex');
 }
 
-function sftpConfigOf(target: Pick<Target, 'config' | 'name' | 'root'>): SftpConfig {
-  const cfg = target.config.sftp;
-  if (!cfg || !cfg.host || !cfg.username) {
-    throw new WorklogError(
-      `${target.name}: no SFTP server configured.`,
-      `Add to ${path.join(target.root, 'worklog.config.json')}:  "sftp": { "host": "…", "username": "…", "port": 22, "remoteRoot": "/" }`,
-    );
-  }
-  return cfg;
+function hasServer(config: WorklogConfig, name: string): boolean {
+  return listServers(config).some((s) => s.name?.toLowerCase() === name.trim().toLowerCase());
+}
+
+function serverOf(target: Pick<Target, 'config' | 'name' | 'root' | 'server'>): NamedServer {
+  return resolveServer(target.config, target.server, target.name, target.root);
 }
 
 async function compareFiles(session: SftpSession, target: Target): Promise<Comparison[]> {
@@ -374,6 +396,8 @@ interface Conflict {
   name: string;
   rel: string;
   status: Status;
+  /** Set when --server picked the server: the advice must name the same one. */
+  server?: string;
 }
 
 /** The message that must not be missed: the server holds work the working copy does not. */
@@ -386,7 +410,7 @@ function emergency(rows: Conflict[]): void {
     for (const row of changed) log.plain(chalk.red(`   ${row.name}/${row.rel}`));
     log.plain(chalk.red('   Someone else changed these files on the server after your snapshot (or your upload was overwritten).'));
     log.plain(chalk.red('   Do NOT upload over them. Bring the server copy in first:'));
-    for (const row of changed) log.plain(chalk.red(`     worklog download ${row.name}/${row.rel}`));
+    for (const row of changed) log.plain(chalk.red(`     worklog download ${row.name}/${row.rel}${row.server ? ` --server ${row.server}` : ''}`));
     log.plain(chalk.red('   then merge your change on top and upload again.'));
   }
   if (unmerged.length > 0) {
@@ -416,7 +440,8 @@ async function withSessions(
 ): Promise<void> {
   const passwords = new PasswordCache();
   for (const target of targets) {
-    const session = new SftpSession(target.name, sftpConfigOf(target));
+    const picked = serverOf(target);
+    const session = new SftpSession(target.name, picked.config, picked.name);
     // A stored password or key serves reads only. Writing to the live site
     // always goes through a password typed by a person, whatever the config
     // holds: that is the gate, and it lives here on purpose.
@@ -435,7 +460,7 @@ async function withSessions(
         // who can type the password; a script gets the error.
         if (!hasTerminal()) throw err;
         log.warn(err instanceof WorklogError ? err.message : String(err));
-        log.dim('  Falling back to the password. Install the key with: worklog sftp install-key');
+        log.dim(`  Falling back to the password. Install the key with: worklog sftp install-key${target.server ? ` --server ${target.server}` : ''}`);
       }
     }
     if (!connected) {
@@ -475,7 +500,7 @@ async function verifyAction(files: string[], options: RangeOptions): Promise<voi
     checked += rows.length;
     notUploaded += n['not-uploaded'] + n.missing;
     badModes += rows.filter((r) => modeWarning(r.rel, r.remoteMode) !== null).length;
-    for (const r of rows) if (BLOCKING.has(r.status)) conflicts.push({ name: target.name, rel: r.rel, status: r.status });
+    for (const r of rows) if (BLOCKING.has(r.status)) conflicts.push({ name: target.name, rel: r.rel, status: r.status, server: target.server });
     log.plain(chalk.dim(`  ${n.same} same · ${n['not-uploaded']} not uploaded · ${n.missing} not there · ${n['server-changed']} server changed${n['live-not-merged'] ? ` · ${n['live-not-merged']} not merged` : ''}${n['local-missing'] ? ` · ${n['local-missing']} no local copy` : ''}`));
   });
   log.plain('');
@@ -514,7 +539,7 @@ async function uploadAction(files: string[], options: UploadOptions): Promise<vo
     printComparison(target, session, rows);
     const conflicts = rows.filter((r) => BLOCKING.has(r.status));
     if (conflicts.length > 0 && !options.force) {
-      emergency(conflicts.map((r) => ({ name: target.name, rel: r.rel, status: r.status })));
+      emergency(conflicts.map((r) => ({ name: target.name, rel: r.rel, status: r.status, server: target.server })));
       throw new WorklogError(
         `${target.name}: nothing uploaded — ${conflicts.length} file(s) hold something on the server that your working copy does not.`,
         'Bring the server copy in first (see above). --force uploads anyway and destroys the server version.',
@@ -548,7 +573,7 @@ async function uploadAction(files: string[], options: UploadOptions): Promise<vo
       log.plain(chalk.dim(`       to    ${session.label}:${session.remotePath(row.rel)}`));
     });
     log.plain('');
-    const go = options.yes || (await confirm(`  Upload ${todo.length} file${todo.length === 1 ? '' : 's'} to ${target.name} (${session.label})?`));
+    const go = options.yes || (await confirm(`  Upload ${todo.length} file${todo.length === 1 ? '' : 's'} to ${target.name} on ${session.label}?`));
     if (!go) {
       log.plain(chalk.dim(`  skipped ${target.name}`));
       return;
@@ -608,7 +633,11 @@ async function downloadAction(files: string[], options: DownloadOptions): Promis
     );
   }
 
-  const target: Target = { git, root, config, name, files: rels, skipped: [] };
+  const target: Target = { git, root, config, name, files: rels, skipped: [], server: options.server };
+  const picked = serverOf(target);
+  // The snapshot branch mirrors one server, the default. Files from another one
+  // stay in the working tree, or the snapshot would claim the default has them.
+  const mirrorsSnapshot = picked.isDefault;
   const written: string[] = [];
   await withSessions([target], async (session) => {
     const rows = await compareFiles(session, target);
@@ -636,6 +665,11 @@ async function downloadAction(files: string[], options: DownloadOptions): Promis
     }
   });
 
+  if (written.length > 0 && options.sync && !mirrorsSnapshot) {
+    log.warn(`Written to the working tree, not recorded: "${picked.name}" is not the default server, and the ${config.mainBranch} snapshot mirrors the default one.`);
+    log.dim('  Review with git diff, then worklog commit.');
+    return;
+  }
   if (written.length === 0 || !options.sync) {
     if (written.length > 0) log.info(`Written to the working tree, not recorded. Record with: worklog sync ${written.join(' ')}`);
     return;
@@ -669,7 +703,7 @@ async function catAction(file: string, options: CatOptions): Promise<void> {
     throw new WorklogError('Say which part: --head <n>, --tail <n> or --grep <regex>.', 'To take the whole file into the repository use: worklog download <path>');
   }
 
-  const target: Target = { git, root, config, name, files: [], skipped: [] };
+  const target: Target = { git, root, config, name, files: [], skipped: [], server: options.server };
   await withSessions([target], async (session) => {
     const remote = await session.stat(rel);
     if (!remote || !remote.isFile) throw new WorklogError(`${session.label}: not on the server: ${rel}`);
@@ -711,19 +745,19 @@ async function catAction(file: string, options: CatOptions): Promise<void> {
  * The only SFTP write a person does not inspect file by file, so it edits
  * nothing but that one file and shows what it did.
  */
-async function installKeyAction(): Promise<void> {
+async function installKeyAction(_site: string | undefined, options: { server?: string }): Promise<void> {
   requireTerminal('sftp install-key');
   const git = new GitService();
   git.setReadOnly(true);
   const root = await git.ensureRepo();
   const config = await loadConfig(root);
   const name = path.basename(root);
-  const target: Target = { git, root, config, name, files: [], skipped: [] };
-  const sftpConfig = sftpConfigOf(target);
-  const probe = new SftpSession(name, sftpConfig);
+  const target: Target = { git, root, config, name, files: [], skipped: [], server: options.server };
+  const picked = serverOf(target);
+  const probe = new SftpSession(name, picked.config, picked.name);
   const keyPath = probe.keyPath();
   if (!keyPath) {
-    throw new WorklogError(`${name}: no "privateKey" in worklog.config.json ("sftp").`, 'Add e.g. "privateKey": "~/.ssh/worklog_read" and run this again.');
+    throw new WorklogError(`${name}: no "privateKey" in worklog.config.json for this server.`, 'Add e.g. "privateKey": "~/.ssh/worklog_read" and run this again.');
   }
   const pub = (await readFile(`${keyPath}.pub`, 'utf8').catch(() => '')).trim();
   if (!pub) throw new WorklogError(`No public key next to ${keyPath} (${keyPath}.pub).`, 'Create the pair with: ssh-keygen -t ed25519 -N "" -f <path>');
@@ -747,7 +781,7 @@ async function installKeyAction(): Promise<void> {
     'write',
   );
 
-  const check = new SftpSession(name, sftpConfig);
+  const check = new SftpSession(name, picked.config, picked.name);
   try {
     await check.connect({ privateKey: keyPath });
     log.success(`The key works: ${check.label} accepted ${keyPath}. Read commands no longer ask for the password.`);
@@ -768,7 +802,7 @@ async function lsAction(dir: string | undefined, options: LsOptions): Promise<vo
     throw new WorklogError(`Invalid --since "${options.since}" — expected YYYY-MM-DD.`);
   }
 
-  const target: Target = { git, root, config, name, files: [], skipped: [] };
+  const target: Target = { git, root, config, name, files: [], skipped: [], server: options.server };
   await withSessions([target], async (session) => {
     const entries: RemoteEntry[] = [];
     const walk = async (folder: string, depth: number): Promise<void> => {
@@ -800,4 +834,24 @@ async function lsAction(dir: string | undefined, options: LsOptions): Promise<vo
     }
     log.plain(chalk.dim(`  ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`));
   });
+}
+
+/** What each site calls its servers. Reads the config files only. */
+async function serversAction(options: { all?: boolean }): Promise<void> {
+  for (const repo of await openRepos(options.all)) {
+    const servers = listServers(repo.config);
+    log.plain('');
+    log.plain(chalk.bold(repo.name));
+    if (servers.length === 0) {
+      log.plain(chalk.dim('  no server configured'));
+      continue;
+    }
+    const width = Math.max(...servers.map((s) => (s.name ?? '(unnamed)').length));
+    for (const s of servers) {
+      const name = (s.name ?? '(unnamed)').padEnd(width);
+      const where = `${s.config.username}@${s.config.host}:${s.config.remoteRoot ?? '/'}${(s.config.port ?? 22) === 22 ? '' : `  port ${s.config.port}`}`;
+      log.plain(`  ${s.isDefault ? chalk.green(name) : name}  ${where}${s.isDefault ? chalk.dim('  (default)') : ''}`);
+    }
+    if (!servers.some((s) => s.isDefault)) log.plain(chalk.yellow('  no default: every command needs --server <name>'));
+  }
 }

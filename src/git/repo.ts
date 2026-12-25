@@ -636,6 +636,33 @@ export class GitService {
     return changes;
   }
 
+  /** The newest commit two refs share, or null when they share none. */
+  async mergeBase(a: string, b: string): Promise<string | null> {
+    try {
+      const hash = (await this.git.raw(['merge-base', a, b])).trim();
+      return /^[0-9a-f]{40}$/.test(hash) ? hash : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Tracked paths whose working-tree copy differs from a ref, with git's
+   * one-letter status (A added, M modified, D deleted). NUL-separated so
+   * spaces are safe; renames are reported as a delete plus an add.
+   */
+  async namesDifferingFrom(ref: string): Promise<Array<{ path: string; status: string }>> {
+    const out = await this.git.raw(['diff', '--name-status', '--no-renames', '-z', ref]);
+    const fields = out.split('\0');
+    const rows: Array<{ path: string; status: string }> = [];
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      const status = fields[i]!.trim();
+      const path = fields[i + 1]!;
+      if (status && path) rows.push({ path, status: status[0]! });
+    }
+    return rows;
+  }
+
   /**
    * How many of a branch's commits touched each path, split by whether the
    * subject marks it a server snapshot. One pass, because snapshot commits

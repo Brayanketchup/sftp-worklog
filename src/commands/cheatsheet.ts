@@ -47,12 +47,15 @@ export function renderCheatsheet(): string {
   row('worklog upload', 'same check, then "Upload N files?" and the password; committed files only');
   row('worklog upload <site>/<path> ...', 'upload just those files, in that order (uncommitted ones too)');
   note('a range works here too: verify -d 2026-01-28 · upload --last 2 · --include-uncommitted');
+  row('worklog sftp servers', 'the servers each site names (production, staging, ...) and which is the default');
+  note('every SFTP command takes --server <name>; without it the site\'s defaultServer is used');
   note('reads use the stored password (passwordFile in worklog.config.json); upload ALWAYS asks you to type it');
   note('upload keeps each server file\'s permission bits; verify shows them and flags a .cgi without x');
   note('upload lists every file with its local and server path and asks y/N first; there is no delete');
 
   section('End of day: the report');
   row('worklog report', "today's changed paths, all sites, one per line (blue committed, red not yet)");
+  note('yellow = changed on an earlier day and still not in the remote (not pushed or merged yet)');
   row('worklog report --copy', 'same, and the list goes to the clipboard: paste into an Excel column');
   row('worklog report --full', 'the whole report: commits, files, imports, summary');
   row('worklog report --full --stats', '...with +N -M line counts next to each file');

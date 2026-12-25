@@ -1,6 +1,6 @@
 {
   "name": "sftp-worklog",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "Git version control, byte-for-byte upload verification and daily work reports for websites deployed over SFTP",
   "author": "Brayan Martinez (https://www.brayanmartinez.com/)",
   "license": "MIT",
@@ -24,7 +24,8 @@
     "build": "tsc",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/servers.test.ts tests/container.test.ts"
   },
   "engines": {
     "node": ">=18"
